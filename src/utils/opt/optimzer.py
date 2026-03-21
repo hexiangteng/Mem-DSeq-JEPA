@@ -170,7 +170,8 @@ def save_jepa_checkpoint(
     lr_scheduler,
     wd_scheduler,
     ema_scheduler,
-    memory: nn.Module = None,        # <-- optional, default None
+    lambda_scheduler=None,
+    memory: nn.Module = None,
 ):
     def _unwrap(m: nn.Module) -> nn.Module:
         return m.module if isinstance(m, DistributedDataParallel) else m
@@ -179,16 +180,17 @@ def save_jepa_checkpoint(
         'epoch': epoch,
         'encoder': _unwrap(encoder).state_dict(),
         'predictor': _unwrap(predictor).state_dict(),
-        'opt': opt.state_dict(),
-        'scaler': scaler.state_dict(),
-        'lr_scheduler': lr_scheduler.state_dict(),
-        'wd_scheduler': wd_scheduler.state_dict(),
-        'ema_scheduler': ema_scheduler.state_dict(),
+        'opt': None if opt is None else opt.state_dict(),
+        'scaler': None if scaler is None else scaler.state_dict(),
+        'lr_scheduler': None if lr_scheduler is None else lr_scheduler.state_dict(),
+        'wd_scheduler': None if wd_scheduler is None else wd_scheduler.state_dict(),
+        'ema_scheduler': None if ema_scheduler is None else ema_scheduler.state_dict(),
+        'lambda_scheduler': None if lambda_scheduler is None else lambda_scheduler.state_dict(),
     }
+
     if target_encoder is not None:
         checkpoint['target_encoder'] = _unwrap(target_encoder).state_dict()
 
-    # ---- optional memory ----
     if memory is not None:
         checkpoint['memory'] = _unwrap(memory).state_dict()
 
@@ -211,6 +213,7 @@ def load_checkpoint(
     lr_scheduler,
     wd_scheduler,
     ema_scheduler,
+    lambda_scheduler=None,
     memory: Optional[nn.Module] = None,
     load_opt: bool = True,          # set False when loading an old ckpt (no memory / different optimizer groups)
     strict_encoder: bool = False,   # False recommended if your current encoder has extra params (e.g., cls_token)
@@ -229,7 +232,7 @@ def load_checkpoint(
       encoder, predictor, target_encoder, opt, scaler, epoch
     """
     checkpoint = torch.load(resume_path, map_location="cpu", weights_only=False)
-    epoch = checkpoint.get("epoch", 0)
+    epoch = checkpoint.get("epoch", 0) + 1
 
     def _unwrap(m: nn.Module) -> nn.Module:
         return m.module if hasattr(m, "module") else m
@@ -276,6 +279,8 @@ def load_checkpoint(
             wd_scheduler.load_state_dict(checkpoint["wd_scheduler"])
         if ema_scheduler is not None and "ema_scheduler" in checkpoint and checkpoint["ema_scheduler"] is not None:
             ema_scheduler.load_state_dict(checkpoint["ema_scheduler"])
+        if lambda_scheduler is not None and "lambda_scheduler" in checkpoint and checkpoint["lambda_scheduler"] is not None:
+            lambda_scheduler.load_state_dict(checkpoint["lambda_scheduler"])
         logger.info(f"[opt] loaded optimizer/schedulers from epoch {epoch}")
     else:
         logger.info("[opt] weights-only resume: skipped loading optimizer/scheduler/scaler states.")

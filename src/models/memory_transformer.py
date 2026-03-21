@@ -162,4 +162,9 @@ class PrototypeMemoryTransformer(nn.Module):
 
         gate = torch.sigmoid(self.resid_gate)
         x_out = x_orig + gate * (x - x_orig)
+
+        if x_key_padding_mask is not None:
+            keep = (~x_key_padding_mask).unsqueeze(-1)   # True for visible tokens
+            x_out = torch.where(keep, x_out, x_orig)
+
         return self.out_norm(x_out)

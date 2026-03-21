@@ -60,7 +60,8 @@ def extract_features_ddp(
     feats_local = {strategy: [] for strategy in feature_strategies}
     labels_local = {strategy: [] for strategy in feature_strategies}
     amp_dtype = torch.bfloat16 if use_amp else torch.float32
-    device = f"cuda:{get_rank()}" if device is None else device
+    model_ref = model.module if hasattr(model, "module") else model
+    device = next(model_ref.parameters()).device
     
     logger.info(f"Extracting features for {len(loader)} batches on device {device}...")
     i = 0
@@ -270,8 +271,8 @@ class KNNEvaluatorDistributed:
         bank_labels = self.bank_labels
         num_types = len(self.feature_strategies)
         
-        if device is None:
-            device = self.device()
+        model_ref = model.module if hasattr(model, "module") else model
+        device = next(model_ref.parameters()).device
             
         model_was_training = model.training
         model.eval()

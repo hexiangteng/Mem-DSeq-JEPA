@@ -63,7 +63,7 @@ def init_distributed_mode(args):
         rank=args.rank,
         timeout=datetime.timedelta(seconds=5400),
     )
-    dist.barrier()
+    dist.barrier(device_ids=[args.gpu])
 
 def is_dist_avail_and_initialized():
     if not dist.is_available():

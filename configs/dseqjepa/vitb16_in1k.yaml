@@ -2,8 +2,8 @@ data:
   root_path: /datasets/ # path to the parent folder of your dataset
   dataset_name: imagenet  # Change to your dataset name if needed
   train_subset_file: meta/in1k_subset10.0%_seed0_train.txt
-  batch_size_per_replica: 32
-  num_workers: 8
+  batch_size_per_replica: 80
+  num_workers: 4
   pin_memory: True
   augmentation:
     crop_size: 224
@@ -106,8 +106,8 @@ framework:
     lambda_start: 0.0
     lambda_end: 1.0
 resume:
-  resume_path: null
-  load_opt: false
+  resume_path: /home/mumuhe/projects/aip-lsigal/mumuhe/SSL/Mem-DSeq-JEPA/logs/pretrain_dseqjepa_vitb16_in1k/checkpoints/dseqjepa_vit_base_latest.pth
+  load_opt: true
 logging:
   log_dir: logs/pretrain_dseqjepa_vitb16_in1k/
   log_step_freq: 100
