@@ -1,11 +1,11 @@
 #!/bin/bash
 #SBATCH --job-name=mem-dseq-pretrain
 #SBATCH --account=aip-lsigal
-#SBATCH --nodes=16
+#SBATCH --nodes=24
 #SBATCH --ntasks-per-node=1
 #SBATCH --gres=gpu:l40s:1
 #SBATCH --cpus-per-task=8
-#SBATCH --time=3:00:00
+#SBATCH --time=12:00:00
 #SBATCH --mem=40G
 #SBATCH --open-mode=append 
 #SBATCH --output=slurm-%j.out

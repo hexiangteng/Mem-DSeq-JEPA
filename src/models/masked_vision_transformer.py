@@ -388,13 +388,23 @@ class MaskedVisionTransformer(nn.Module):
             in_chans=in_chans,
             embed_dim=embed_dim)
         num_patches = self.patch_embed.num_patches
-        # --  positional embedding
-        self.pos_embed = nn.Parameter(torch.zeros(1, num_patches, embed_dim), requires_grad=False)
-        pos_embed = get_2d_sincos_pos_embed(self.pos_embed.shape[-1],
-                                            int(self.patch_embed.num_patches**.5),
-                                            cls_token=False)
-        self.pos_embed.data.copy_(torch.from_numpy(pos_embed).float().unsqueeze(0))
         self.use_class_token = use_class_token
+
+        # -- positional embedding
+        pos_embed_len = num_patches + 1 if self.use_class_token else num_patches
+        self.pos_embed = nn.Parameter(
+            torch.zeros(1, pos_embed_len, embed_dim),
+            requires_grad=False
+        )
+
+        pos_embed = get_2d_sincos_pos_embed(
+            embed_dim,
+            int(self.patch_embed.num_patches ** 0.5),
+            cls_token=self.use_class_token,
+        )
+        self.pos_embed.data.copy_(torch.from_numpy(pos_embed).float().unsqueeze(0))
+
+        # -- class token
         if self.use_class_token:
             self.cls_token = nn.Parameter(torch.zeros(1, 1, embed_dim))
             trunc_normal_(self.cls_token, std=init_std)
@@ -437,30 +447,19 @@ class MaskedVisionTransformer(nn.Module):
                 nn.init.constant_(m.bias, 0)
 
     def prepare_tokens(self, x, masks=None):
-        """Target Encoder / Context Encoder token preparation with optional masking.
-        params: x: torch.Tensor: Input images of shape (B, C, H, W)
-        params: masks: torch.Tensor: Optional binary masks of shape (B*(Nd-1), N), 0 for keep, 1 for masked
-        returns: torch.Tensor: Prepared tokens of shape (B*(Nd-1), N_masked, D) or (B, N, D) if no masks provided
-        """
         # -- patchify x
         x = self.patch_embed(x)
         B, N, D = x.shape
-        
+
         # -- add class token
         if self.use_class_token:
-            class_tokens = (
-                self.cls_token.expand(B, -1, -1) 
-            )
-            x = torch.cat((class_tokens, x), dim=1)
+            cls_tokens = self.cls_token.expand(B, -1, -1)
+            x = torch.cat((cls_tokens, x), dim=1)
 
         # -- add positional embedding to x
-        # pos_embed = self.interpolate_pos_encoding(x, self.pos_embed)
-        if self.use_class_token:
-            pos_embed = self.pos_embed.repeat(B, 1, 1)
-            pos_embed = torch.cat((torch.zeros(B, 1, D, device=x.device), pos_embed), dim=1)
-        else:
-            pos_embed = self.pos_embed.repeat(B, 1, 1)
+        pos_embed = self.interpolate_pos_encoding(x, self.pos_embed)
         x = x + pos_embed
+
         return x
         
     def forward(self, x, masks=None, K=1, return_attention=False):
@@ -594,20 +593,54 @@ class MaskedVisionTransformer(nn.Module):
         return output
 
     def interpolate_pos_encoding(self, x, pos_embed):
-        npatch = x.shape[1] - 1
-        N = pos_embed.shape[1] - 1
-        if npatch == N:
-            return pos_embed
-        class_emb = pos_embed[:, 0]
-        pos_embed = pos_embed[:, 1:]
+        """
+        x: (B, L, D)
+        pos_embed: (1, L0, D)
+
+        Supports both:
+        - use_class_token = True  -> pos_embed has 1 + N positions
+        - use_class_token = False -> pos_embed has N positions
+        """
         dim = x.shape[-1]
-        pos_embed = nn.functional.interpolate(
-            pos_embed.reshape(1, int(math.sqrt(N)), int(math.sqrt(N)), dim).permute(0, 3, 1, 2),
-            scale_factor=math.sqrt(npatch / N),
+
+        if self.use_class_token:
+            npatch = x.shape[1] - 1
+            N = pos_embed.shape[1] - 1
+
+            if npatch == N:
+                return pos_embed
+
+            class_pos_embed = pos_embed[:, :1]   # (1, 1, D)
+            patch_pos_embed = pos_embed[:, 1:]   # (1, N, D)
+        else:
+            npatch = x.shape[1]
+            N = pos_embed.shape[1]
+
+            if npatch == N:
+                return pos_embed
+
+            class_pos_embed = None
+            patch_pos_embed = pos_embed
+
+        h0 = w0 = int(math.sqrt(N))
+        h1 = w1 = int(math.sqrt(npatch))
+
+        if h0 * w0 != N:
+            raise ValueError(f"pos_embed patch length {N} is not a perfect square.")
+        if h1 * w1 != npatch:
+            raise ValueError(f"target patch length {npatch} is not a perfect square.")
+
+        patch_pos_embed = nn.functional.interpolate(
+            patch_pos_embed.reshape(1, h0, w0, dim).permute(0, 3, 1, 2),
+            size=(h1, w1),
             mode='bicubic',
+            align_corners=False,
         )
-        pos_embed = pos_embed.permute(0, 2, 3, 1).view(1, -1, dim)
-        return torch.cat((class_emb.unsqueeze(0), pos_embed), dim=1)
+        patch_pos_embed = patch_pos_embed.permute(0, 2, 3, 1).reshape(1, h1 * w1, dim)
+
+        if self.use_class_token:
+            return torch.cat((class_pos_embed, patch_pos_embed), dim=1)
+        return patch_pos_embed
 
 
 def vit_predictor(**kwargs):

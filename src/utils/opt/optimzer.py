@@ -84,33 +84,37 @@ def get_pretrain_optimizer(
     """
     wd_filter = get_wd_filter(bias_decay, norm_decay)
 
-    def make_groups(named_params, lr_scale: float):
-        # Keep your "filter out frozen params" behavior
+    def make_groups(named_params, lr_scale: float, prefix: str):
         named_params = [(n, p) for (n, p) in named_params if p.requires_grad]
         decay_params    = [p for n, p in named_params if wd_filter(n, p)]
         no_decay_params = [p for n, p in named_params if not wd_filter(n, p)]
 
         groups = []
         if len(decay_params) > 0:
-            groups.append({"params": decay_params, "lr_scale": lr_scale})
+            groups.append({
+                "params": decay_params,
+                "lr_scale": lr_scale,
+                "group_name": f"{prefix}_decay",
+            })
         if len(no_decay_params) > 0:
-            groups.append({"params": no_decay_params, "weight_decay": 0.0, "WD_exclude": True, "lr_scale": lr_scale})
+            groups.append({
+                "params": no_decay_params,
+                "weight_decay": 0.0,
+                "WD_exclude": True,
+                "lr_scale": lr_scale,
+                "group_name": f"{prefix}_no_decay",
+            })
         return groups
 
     param_groups = []
-    # encoder groups (small lr)
-    param_groups += make_groups(encoder.named_parameters(), vit_lr_mult)
+    param_groups += make_groups(encoder.named_parameters(), vit_lr_mult, "encoder")
+    param_groups += make_groups(predictor.named_parameters(), pred_lr_mult, "predictor")
 
-    # predictor groups (usually small too, or freeze it)
-    param_groups += make_groups(predictor.named_parameters(), pred_lr_mult)
-
-    # optional projector (default scale 1.0)
     if mlp_projector is not None:
-        param_groups += make_groups(mlp_projector.named_parameters(), 1.0)
+        param_groups += make_groups(mlp_projector.named_parameters(), 1.0, "projector")
 
-    # memory groups (bigger lr)
     if memory is not None:
-        param_groups += make_groups(memory.named_parameters(), memory_lr_mult)
+        param_groups += make_groups(memory.named_parameters(), memory_lr_mult, "memory")
 
     optimizer = get_optimizer(optimizer_name, param_groups)
     return optimizer
@@ -126,6 +130,7 @@ def get_probing_optimizer(
     batch_size_per_replica: int = 32,
     base_lr_batch_size: int = 256,
     auto_lr_scaling: bool = False,
+    memory_lr_mult: float = 1.0,
     **kwargs,
 ):
     """
@@ -136,19 +141,14 @@ def get_probing_optimizer(
         optimizer_name (str): Name of optimizer ('adamw', 'sgd', etc.)
         bias_decay (bool): Apply weight decay to bias params if True.
         norm_decay (bool): Apply weight decay to norm layers if True.
+        memory_lr_mult (float): LR multiplier for memory_module params.
+                                head lr = lr
+                                memory lr = lr * memory_lr_mult
     Returns:
         torch.optim.Optimizer: Configured optimizer.
     """
     wd_filter = get_wd_filter(bias_decay, norm_decay)
 
-    all_named = list(model.named_parameters())
-    decay_params    = [p for n, p in all_named if wd_filter(n, p)]
-    no_decay_params = [p for n, p in all_named if not wd_filter(n, p)]
-
-    param_groups = [
-        {"params": decay_params, "weight_decay": weight_decay},
-        {"params": no_decay_params, "weight_decay": 0.0, "WD_exclude": True},
-    ]
     lr = _compute_scaled_lr(
         base_lr,
         world_size,
@@ -156,6 +156,62 @@ def get_probing_optimizer(
         base_lr_batch_size,
         auto_lr_scaling,
     )
+
+    all_named = [(n, p) for n, p in model.named_parameters() if p.requires_grad]
+
+    # ---- split head vs memory ----
+    head_named = []
+    memory_named = []
+
+    for n, p in all_named:
+        if n.startswith("memory_module."):
+            memory_named.append((n, p))
+        else:
+            head_named.append((n, p))
+
+    # ---- split decay vs no_decay inside each group ----
+    head_decay = [p for n, p in head_named if wd_filter(n, p)]
+    head_no_decay = [p for n, p in head_named if not wd_filter(n, p)]
+
+    memory_decay = [p for n, p in memory_named if wd_filter(n, p)]
+    memory_no_decay = [p for n, p in memory_named if not wd_filter(n, p)]
+
+    param_groups = []
+
+    if len(head_decay) > 0:
+        param_groups.append({
+            "params": head_decay,
+            "weight_decay": weight_decay,
+            "lr": lr,
+            "group_name": "head_decay",
+        })
+
+    if len(head_no_decay) > 0:
+        param_groups.append({
+            "params": head_no_decay,
+            "weight_decay": 0.0,
+            "WD_exclude": True,
+            "lr": lr,
+            "group_name": "head_no_decay",
+        })
+
+    if len(memory_decay) > 0:
+        param_groups.append({
+            "params": memory_decay,
+            "weight_decay": weight_decay,
+            "lr": lr * memory_lr_mult,
+            "group_name": "memory_decay",
+        })
+
+    if len(memory_no_decay) > 0:
+        param_groups.append({
+            "params": memory_no_decay,
+            "weight_decay": 0.0,
+            "WD_exclude": True,
+            "lr": lr * memory_lr_mult,
+            "group_name": "memory_no_decay",
+        })
+
     optimizer = get_optimizer(optimizer_name, param_groups, lr=lr, **kwargs)
     return optimizer
 
@@ -283,25 +339,72 @@ def load_checkpoint(
             lambda_scheduler.load_state_dict(checkpoint["lambda_scheduler"])
         logger.info(f"[opt] loaded optimizer/schedulers from epoch {epoch}")
     else:
+        epoch = 1
         logger.info("[opt] weights-only resume: skipped loading optimizer/scheduler/scaler states.")
+
 
     logger.info(f"read-path: {resume_path}")
     del checkpoint
     return encoder, predictor, target_encoder, opt, scaler, epoch
 
+# def load_jepa_target_encoder_weights(
+#     target_encoder: nn.Module,
+#     checkpoint_path: str,
+#     map_device: str = 'cpu',
+# ):  
+#     checkpoint = torch.load(checkpoint_path, map_location=map_device, weights_only=False)
+#     target_encoder_ckpt = checkpoint['target_encoder'] if 'target_encoder' in checkpoint else checkpoint['encoder']
+    
+#     if "module." in list(target_encoder_ckpt.keys())[0]:
+#         # Remove 'module.' prefix if present (from DDP training)
+#         target_encoder_ckpt = {k.replace("module.", ""): v for k, v in target_encoder_ckpt.items()}
+#     target_encoder.load_state_dict(target_encoder_ckpt)
+#     return target_encoder
+def _strip_module_prefix(state_dict):
+    if len(state_dict) > 0 and list(state_dict.keys())[0].startswith("module."):
+        return {k.replace("module.", "", 1): v for k, v in state_dict.items()}
+    return state_dict
+
 def load_jepa_target_encoder_weights(
     target_encoder: nn.Module,
     checkpoint_path: str,
     map_device: str = 'cpu',
-):  
+    memory_module: nn.Module = None,
+    load_memory: bool = False,
+):
     checkpoint = torch.load(checkpoint_path, map_location=map_device, weights_only=False)
+
     target_encoder_ckpt = checkpoint['target_encoder'] if 'target_encoder' in checkpoint else checkpoint['encoder']
-    
-    if "module." in list(target_encoder_ckpt.keys())[0]:
-        # Remove 'module.' prefix if present (from DDP training)
-        target_encoder_ckpt = {k.replace("module.", ""): v for k, v in target_encoder_ckpt.items()}
-    target_encoder.load_state_dict(target_encoder_ckpt)
-    return target_encoder
+    target_encoder_ckpt = _strip_module_prefix(target_encoder_ckpt)
+
+    model_state = target_encoder.state_dict()
+    ckpt_has_cls = "cls_token" in target_encoder_ckpt
+    model_has_cls = "cls_token" in model_state
+    if ckpt_has_cls != model_has_cls:
+        raise RuntimeError(
+            f"Checkpoint/model mismatch for cls_token: "
+            f"checkpoint has cls_token={ckpt_has_cls}, model has cls_token={model_has_cls}. "
+            f"Please check use_class_token in linear probing config."
+        )
+
+    if "pos_embed" in target_encoder_ckpt and "pos_embed" in model_state:
+        if target_encoder_ckpt["pos_embed"].shape != model_state["pos_embed"].shape:
+            raise RuntimeError(
+                f"pos_embed shape mismatch: "
+                f"checkpoint {tuple(target_encoder_ckpt['pos_embed'].shape)} vs "
+                f"model {tuple(model_state['pos_embed'].shape)}"
+            )
+
+    target_encoder.load_state_dict(target_encoder_ckpt, strict=True)
+
+    if load_memory:
+        assert memory_module is not None, "load_memory=True but memory_module is None"
+        if "memory" not in checkpoint:
+            raise KeyError("Checkpoint does not contain key 'memory'")
+        memory_ckpt = _strip_module_prefix(checkpoint["memory"])
+        memory_module.load_state_dict(memory_ckpt, strict=True)
+
+    return target_encoder, memory_module
 
 def load_jepa_all_weights_for_analysis(
     encoder: nn.Module,

@@ -199,12 +199,74 @@ def get_grad_params(optimizer):
                 params.append(p)
     return params
 
+def get_optimizer_group_stats(optimizer):
+    stats = {}
+    for i, group in enumerate(optimizer.param_groups):
+        name = group.get("group_name", f"group_{i}")
+        stats[name] = {
+            "lr": float(group.get("lr", 0.0)),
+            "wd": float(group.get("weight_decay", 0.0)),
+            "lr_scale": float(group.get("lr_scale", 1.0)),
+            "n_tensors": len(group["params"]),
+            "n_params": int(sum(p.numel() for p in group["params"])),
+        }
+    return stats
+
+
+def format_optimizer_group_stats(optimizer):
+    stats = get_optimizer_group_stats(optimizer)
+    parts = []
+    for name, s in stats.items():
+        parts.append(
+            f"{name}(lr={s['lr']:.3e},wd={s['wd']:.3e},scale={s['lr_scale']:.3f},n={s['n_params']})"
+        )
+    return " | ".join(parts)
+
 
 def optimizer_has_nonfinite_grad(optimizer) -> bool:
     for p in get_grad_params(optimizer):
         if not torch.isfinite(p.grad).all():
             return True
     return False
+
+def module_grad_norm(module):
+    if module is None:
+        return 0.0, 0
+    total_sq = 0.0
+    count = 0
+    for p in module.parameters():
+        if p.grad is not None:
+            total_sq += p.grad.detach().float().pow(2).sum().item()
+            count += 1
+    return total_sq ** 0.5, count
+
+
+@torch.no_grad()
+def clone_named_params(module):
+    if module is None:
+        return {}
+    return {
+        n: p.detach().float().clone()
+        for n, p in module.named_parameters()
+        if p.requires_grad
+    }
+
+
+@torch.no_grad()
+def compute_param_rel_change(module, ref_params):
+    if module is None or not ref_params:
+        return 0.0
+    total_diff_sq = 0.0
+    total_ref_sq = 0.0
+    for n, p in module.named_parameters():
+        if not p.requires_grad or n not in ref_params:
+            continue
+        cur = p.detach().float()
+        ref = ref_params[n]
+        diff = cur - ref
+        total_diff_sq += diff.pow(2).sum().item()
+        total_ref_sq += ref.pow(2).sum().item()
+    return (total_diff_sq ** 0.5) / ((total_ref_sq ** 0.5) + 1e-12)
 
 
 def main(params, args):
@@ -465,6 +527,9 @@ def main(params, args):
     eval_freq = params["logging"]["eval"]["eval_epoch_freq"]
     logger.info(f"Evaluating with strategy: {eval_strategy} every {eval_freq} epochs.")
 
+    mem_mod_for_track = unwrap_model(memory) if memory is not None else None
+    memory_param_ref = clone_named_params(mem_mod_for_track)
+
     enc_mod_for_eval = unwrap_model(encoder)
     if eval_strategy == "knn":
         knn = KNNEvaluatorDistributed(
@@ -503,6 +568,7 @@ def main(params, args):
             f"[Freeze] epoch={epoch}: encoder_trainable={enc_trainable}, "
             f"predictor_trainable={pred_trainable}, memory={'on' if memory is not None else 'off'}"
         )
+        logger.info(f"[OPT-GROUPS] epoch={epoch} {format_optimizer_group_stats(optimizer)}")
 
         if train_sampler is not None:
             train_sampler.set_epoch(epoch)
@@ -554,6 +620,7 @@ def main(params, args):
 
                 lambda_val = float(lambda_scheduler.current_lambda())
                 use_dseqjepa = sample_global_dseq_flag(lambda_val, device, rank)
+                use_dseqjepa = 1
 
                 def jepa_loss() -> torch.Tensor:
                     start_evt = CUDAEvent(enable_timing=True)
@@ -645,8 +712,8 @@ def main(params, args):
                     mask_pred_meter.step(calculate_masked_ratio(target_masks_dseq))
                     return loss
 
-                loss = dseqjepa_loss() if use_dseqjepa else jepa_loss()
-                dseq_usage_meter.step(float(use_dseqjepa))
+            loss = dseqjepa_loss() if use_dseqjepa else jepa_loss()
+            dseq_usage_meter.step(float(use_dseqjepa))
 
             if not torch.isfinite(loss):
                 logger.warning(f"Non-finite loss detected at epoch={epoch}, step={step}, loss={loss.detach().item()}")
@@ -654,6 +721,8 @@ def main(params, args):
                 raise RuntimeError(f"Non-finite loss on rank {rank}: {loss.detach().item()}")
 
             loss.backward()
+
+            mem_grad_norm, mem_grad_count = module_grad_norm(mem_mod)
 
             bad_grad_local = optimizer_has_nonfinite_grad(optimizer)
             bad_grad = torch.tensor([1 if bad_grad_local else 0], device=device, dtype=torch.int64)
@@ -683,7 +752,14 @@ def main(params, args):
 
             log_step = (epoch - 1) * ipe + step
 
+            mem_gate = mem_mod.current_gate_value() if (mem_mod is not None and hasattr(mem_mod, "current_gate_value")) else -1.0
             if step % params["logging"]["log_step_freq"] == 0:
+                group_stats = get_optimizer_group_stats(optimizer)
+
+                enc_lr = group_stats.get("encoder_decay", {}).get("lr", -1.0)
+                pred_lr = group_stats.get("predictor_decay", {}).get("lr", -1.0)
+                mem_lr = group_stats.get("memory_decay", {}).get("lr", -1.0)
+
                 logger.info(
                     f"Epoch [{epoch}/{num_epochs}] Step [{step}/{ipe}] "
                     f"Loss: {loss_meter.val:.4f} ({loss_meter.avg:.4f}) "
@@ -692,7 +768,13 @@ def main(params, args):
                     f"Time_enc: {time_enc_meter.avg:.4f}s "
                     f"Time_pred: {time_pred_meter.avg:.4f}s "
                     f"Lambda: {lambda_scheduler.current_lambda():.4f} "
-                    f"LR: {lr_scheduler.get_current_lr():.6f} "
+                    f"LR_main: {lr_scheduler.get_current_lr():.6f} "
+                    f"LR_enc: {enc_lr:.3e} "
+                    f"LR_pred: {pred_lr:.3e} "
+                    f"LR_mem: {mem_lr:.3e} "
+                    f"MemGrad: {mem_grad_norm:.3e} "
+                    f"MemGradTensors: {mem_grad_count} "
+                    f"MemGate: {mem_gate:.4f} "
                     f"WD: {wd_scheduler.get_current_wd():.6f} "
                     f"EMA: {ema_scheduler.current_ema():.4f} "
                     f"DSeq-JEPA Usage: {dseq_usage_meter.avg:.4f}"
@@ -710,7 +792,12 @@ def main(params, args):
                                 "mask_pred": mask_pred_meter.avg,
                                 "time_enc": time_enc_meter.avg,
                                 "time_pred": time_pred_meter.avg,
-                                "lr": lr_scheduler.get_current_lr(),
+                                "lr_main": lr_scheduler.get_current_lr(),
+                                "lr_encoder": enc_lr,
+                                "lr_predictor": pred_lr,
+                                "lr_memory": mem_lr,
+                                "mem_grad_norm": mem_grad_norm,
+                                "mem_grad_tensors": mem_grad_count,
                                 "wd": wd_scheduler.get_current_wd(),
                                 "ema_m": ema_scheduler.current_ema(),
                                 "lambda": lambda_scheduler.current_lambda(),
@@ -760,6 +847,9 @@ def main(params, args):
             ema_scheduler.step()
             lambda_scheduler.step()
 
+        if memory is not None:
+            mem_rel_change = compute_param_rel_change(mem_mod, memory_param_ref)
+            logger.info(f"[MEM-UPDATE] epoch={epoch} rel_change_from_start={mem_rel_change:.6e}")
         safe_barrier(args.gpu)
 
         if epoch % eval_freq == 0:

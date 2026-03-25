@@ -110,6 +110,10 @@ class PrototypeMemoryTransformer(nn.Module):
         self.resid_gate = nn.Parameter(torch.ones(1, 1, 1) * gate_init)
         self.out_norm = nn.LayerNorm(embed_dim)
 
+    @torch.no_grad()
+    def current_gate_value(self) -> float:
+        return float(torch.sigmoid(self.resid_gate).mean().item())
+        
     def forward(self, x: torch.Tensor, x_key_padding_mask: torch.Tensor | None = None) -> torch.Tensor:
         """
         x: (B, N, D)

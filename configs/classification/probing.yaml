@@ -1,6 +1,6 @@
 data:
-  root_path: ./data/ # path to the parent folder of your dataset
-  dataset_name: imagenet1k  # Change to your dataset name if needed
+  root_path: /datasets/ # path to the parent folder of your dataset
+  dataset_name: imagenet  # Change to your dataset name if needed
   train_subset_file: null
   test_subset_file: null
   batch_size_per_replica: 32
@@ -18,6 +18,7 @@ opt:
   weight_decay: 0.0005
   momentum: 0.9
   nesterov: True
+  memory_lr_mult: 0.1
   lr: 
     auto_lr_scaling: True
     base_lr: 0.01
@@ -32,16 +33,28 @@ opt:
 framework:
   name: probing
 model:
-  pretrained_weights: # YOUR PATH HERE
+  pretrained_weights: /home/mumuhe/projects/aip-lsigal/mumuhe/SSL/Mem-DSeq-JEPA/logs/pretrain_dseqjepa_vitb16_in1k_from_dseq+mem/checkpoints/dseqjepa_vit_base_latest.pth  # /scratch/mumuhe/models/DSeq-JEPA/pretrain_ckpt.pth # YOUR PATH HERE
   model_name: vit_base
   patch_size: 16
   num_classes: 1000
   head_type: linear  # linear or mlp
   use_bn: True
+  use_masked_vit: True
+  use_class_token: True
+  use_memory: true
+  freeze_memory: false
+  use_cls_pool: false
+  memory:
+    num_prototypes: 256
+    depth: 2
+    num_heads: 8
+    mlp_ratio: 4.0
+    dropout: 0.0
+    gate_init: -3.0
 resume:
   resume_path: null
 logging:
-  log_dir: logs/probing_ijepa_vitb_in1k/
+  log_dir: logs/probing_dseqjepa_vitb_in1k_mem_update/
   log_step_freq: 100
   use_tensorboard: True
   use_csv: True
@@ -51,7 +64,7 @@ logging:
     ckpt_epoch_freq: 10
     save_best: True
   wandb: 
-    use_wandb: True
+    use_wandb: False
     project_name: FG-JEPA
     entity: shuns71
     run_name: linear_ijepa_vitb16_in1k

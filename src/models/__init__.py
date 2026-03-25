@@ -1,6 +1,7 @@
 from src.models.vision_transformer import VisionTransformer, VisionTransformerPredictor, init_weights
 from src.models.masked_vision_transformer import MaskedVisionTransformer, MaskedVisionTransformerPredictor
-from src.models.head import LinearEvalModel
+from src.models.head import LinearEvalModel, LinearEvalModelWithMemory
+from src.models.memory_transformer import PrototypeMemoryTransformer
 from src.models import vision_transformer as vit
 from src.models import masked_vision_transformer as masked_vit
 from src.models.projector import VICRegProjector
@@ -61,6 +62,9 @@ def init_target_encoder(
     model_name: str = 'vit_base',
     crop_size: int = 224,
     use_masked_vit: bool = False,
+    use_class_token: bool = False,
+    use_memory: bool = False,
+    memory_cfg: dict = None,
     **kwargs,
 ):
     vit_model = vit if not use_masked_vit else masked_vit
@@ -69,10 +73,28 @@ def init_target_encoder(
         patch_size=patch_size,
         use_projector=False,
         drop_path_rate=0.0,
+        use_class_token=use_class_token,
     ).to(device)
+
     for m in target_encoder.modules():
         init_weights(m)
-    return target_encoder
+
+    memory_module = None
+    if use_memory:
+        memory_cfg = memory_cfg or {}
+        memory_module = PrototypeMemoryTransformer(
+            embed_dim=target_encoder.embed_dim,
+            num_prototypes=memory_cfg.get("num_prototypes", 256),
+            depth=memory_cfg.get("depth", 2),
+            num_heads=memory_cfg.get("num_heads", 8),
+            mlp_ratio=memory_cfg.get("mlp_ratio", 4.0),
+            dropout=memory_cfg.get("dropout", 0.0),
+            gate_init=memory_cfg.get("gate_init", -3.0),
+        ).to(device)
+        for m in memory_module.modules():
+            init_weights(m)
+
+    return target_encoder, memory_module
 
 def init_probing_model(
     backbone: torch.nn.Module,
@@ -82,18 +104,38 @@ def init_probing_model(
     head_type: str = 'linear',
     use_bn: bool = True,
     mlp_config: dict = None,
+    use_memory: bool = False,
+    memory_module: torch.nn.Module = None,
+    freeze_memory: bool = False,
+    use_cls_pool: bool = False,
     **kwargs,
 ):
-    head = LinearEvalModel(
-        backbone=backbone,
-        freeze_backbone=freeze_backbone,
-        embed_dim=embed_dim,
-        num_classes=num_classes,
-        head_type=head_type,
-        use_bn=use_bn,
-        mlp_config=mlp_config,
-        **kwargs,
-    )
+    if use_memory:
+        assert memory_module is not None, "use_memory=True but memory_module is None"
+        head = LinearEvalModelWithMemory(
+            backbone=backbone,
+            memory_module=memory_module,
+            freeze_backbone=freeze_backbone,
+            freeze_memory=freeze_memory,
+            embed_dim=embed_dim,
+            num_classes=num_classes,
+            head_type=head_type,
+            use_bn=use_bn,
+            mlp_config=mlp_config,
+            use_cls_pool=use_cls_pool,
+            **kwargs,
+        )
+    else:
+        head = LinearEvalModel(
+            backbone=backbone,
+            freeze_backbone=freeze_backbone,
+            embed_dim=embed_dim,
+            num_classes=num_classes,
+            head_type=head_type,
+            use_bn=use_bn,
+            mlp_config=mlp_config,
+            **kwargs,
+        )
     return head
 
 def init_projector(
